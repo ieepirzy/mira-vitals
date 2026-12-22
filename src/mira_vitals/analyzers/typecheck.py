@@ -20,7 +20,7 @@ import re
 from collections import Counter
 from typing import Any
 
-from .base import ToolRun, run, tool_version, which
+from .base import ToolRun, VersionUnavailable, run, tool_version, which
 
 #: pyright exit codes that mean "the checker ran".  0 = no diagnostics,
 #: 1 = diagnostics reported.  2 (fatal), 3 (config parse error) and 4 (invalid
@@ -55,10 +55,11 @@ def _collect_pyright(paths: list[str], *, cwd: str | None) -> tuple[dict[str, An
     executable = which("pyright") or "pyright"
     argv = [executable, "--outputjson", *paths]
     tool = ToolRun(name="pyright", command=argv)
-    tool.version = tool_version([executable, "--version"])
-    if tool.version is None:
+    try:
+        tool.version = tool_version([executable, "--version"])
+    except VersionUnavailable as exc:
         tool.status = "unavailable"
-        tool.error = "pyright is not installed"
+        tool.error = f"pyright {exc}"
         return _empty("pyright", "unavailable", tool.error), tool
 
     result = run(argv, cwd=cwd)
@@ -127,10 +128,11 @@ def _collect_mypy(paths: list[str], *, cwd: str | None) -> tuple[dict[str, Any],
     executable = which("mypy") or "mypy"
     argv = [executable, "--no-color-output", "--no-error-summary", "--show-error-codes", *paths]
     tool = ToolRun(name="mypy", command=argv)
-    tool.version = tool_version([executable, "--version"])
-    if tool.version is None:
+    try:
+        tool.version = tool_version([executable, "--version"])
+    except VersionUnavailable as exc:
         tool.status = "unavailable"
-        tool.error = "mypy is not installed"
+        tool.error = f"mypy {exc}"
         return _empty("mypy", "unavailable", tool.error), tool
 
     result = run(argv, cwd=cwd)

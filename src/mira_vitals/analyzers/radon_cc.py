@@ -38,7 +38,7 @@ from __future__ import annotations
 import json
 from typing import Any, Iterator
 
-from .base import Completed, ToolRun, run, tool_version, which
+from .base import Completed, ToolRun, VersionUnavailable, run, tool_version, which
 
 #: Block types that count as "a function" for the aggregate and for the
 #: denominator of every per-function ratio.
@@ -81,10 +81,11 @@ def collect_complexity(paths: list[str], *, cwd: str | None = None) -> tuple[lis
     executable = which("radon")
     argv = _radon_argv(executable) + ["cc", "-j", "--show-closures", *paths]
     tool = ToolRun(name="radon", command=argv)
-    tool.version = tool_version(_radon_argv(executable) + ["--version"])
-    if tool.version is None:
+    try:
+        tool.version = tool_version(_radon_argv(executable) + ["--version"])
+    except VersionUnavailable as exc:
         tool.status = "unavailable"
-        tool.error = "radon is not installed or did not report a version"
+        tool.error = f"radon {exc}"
         return [], tool
 
     result: Completed = run(argv, cwd=cwd)
@@ -172,10 +173,11 @@ def collect_raw(paths: list[str], *, cwd: str | None = None) -> tuple[dict[str, 
     executable = which("radon")
     argv = _radon_argv(executable) + ["raw", "-j", *paths]
     tool = ToolRun(name="radon-raw", command=argv)
-    tool.version = tool_version(_radon_argv(executable) + ["--version"])
-    if tool.version is None:
+    try:
+        tool.version = tool_version(_radon_argv(executable) + ["--version"])
+    except VersionUnavailable as exc:
         tool.status = "unavailable"
-        tool.error = "radon is not installed"
+        tool.error = f"radon {exc}"
         return {}, tool
 
     result = run(argv, cwd=cwd)
@@ -204,10 +206,11 @@ def collect_maintainability(paths: list[str], *, cwd: str | None = None) -> tupl
     executable = which("radon")
     argv = _radon_argv(executable) + ["mi", "-j", "--show", *paths]
     tool = ToolRun(name="radon-mi", command=argv)
-    tool.version = tool_version(_radon_argv(executable) + ["--version"])
-    if tool.version is None:
+    try:
+        tool.version = tool_version(_radon_argv(executable) + ["--version"])
+    except VersionUnavailable as exc:
         tool.status = "unavailable"
-        tool.error = "radon is not installed"
+        tool.error = f"radon {exc}"
         return {}, tool
 
     result = run(argv, cwd=cwd)
@@ -237,10 +240,11 @@ def collect_halstead(paths: list[str], *, cwd: str | None = None) -> tuple[dict[
     executable = which("radon")
     argv = _radon_argv(executable) + ["hal", "-j", *paths]
     tool = ToolRun(name="radon-hal", command=argv)
-    tool.version = tool_version(_radon_argv(executable) + ["--version"])
-    if tool.version is None:
+    try:
+        tool.version = tool_version(_radon_argv(executable) + ["--version"])
+    except VersionUnavailable as exc:
         tool.status = "unavailable"
-        tool.error = "radon is not installed"
+        tool.error = f"radon {exc}"
         return {}, tool
 
     result = run(argv, cwd=cwd)

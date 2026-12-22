@@ -34,7 +34,7 @@ import os
 from collections import Counter
 from typing import Any
 
-from .base import ToolRun, run, tool_version, which
+from .base import ToolRun, VersionUnavailable, run, tool_version, which
 
 #: Rule prefixes whose violations block CI.  Deliberately narrow to start:
 #: pyflakes correctness (F) and the syntax/runtime-error subset of pycodestyle
@@ -103,10 +103,11 @@ def collect(
         argv += ["--ignore", ",".join(ignore)]
     argv += list(paths)
     tool = ToolRun(name="ruff", command=argv)
-    tool.version = tool_version([executable, "--version"])
-    if tool.version is None:
+    try:
+        tool.version = tool_version([executable, "--version"])
+    except VersionUnavailable as exc:
         tool.status = "unavailable"
-        tool.error = "ruff is not installed"
+        tool.error = f"ruff {exc}"
         return _empty(), tool
 
     # --exit-zero keeps findings out of the exit code so that a non-zero exit
