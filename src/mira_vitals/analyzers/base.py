@@ -13,6 +13,11 @@ from typing import Any
 #: finite budget; exceeding it is recorded as an error, not a zero.
 DEFAULT_TIMEOUT_SECONDS = 600
 
+#: Budget for a ``--version`` call.  Not a small one: the PyPI ``pyright``
+#: package sets up Node on its first call, which on a loaded runner has
+#: outlasted a minute (#17).
+VERSION_TIMEOUT_SECONDS = 300
+
 
 @dataclass
 class ToolRun:
@@ -52,6 +57,9 @@ class Completed:
     stdout: str
     stderr: str
     duration: float
+    #: Why there is no exit code, when there is none (``returncode == -1``).
+    timed_out: bool = False
+    not_found: bool = False
 
 
 def which(executable: str) -> str | None:
@@ -86,9 +94,16 @@ def run(
             stdout=exc.stdout or "" if isinstance(exc.stdout, str) else "",
             stderr=f"timed out after {timeout}s",
             duration=time.monotonic() - started,
+            timed_out=True,
         )
     except OSError as exc:
-        return Completed(returncode=-1, stdout="", stderr=str(exc), duration=time.monotonic() - started)
+        return Completed(
+            returncode=-1,
+            stdout="",
+            stderr=str(exc),
+            duration=time.monotonic() - started,
+            not_found=isinstance(exc, FileNotFoundError),
+        )
     return Completed(
         returncode=proc.returncode,
         stdout=proc.stdout,
@@ -108,21 +123,36 @@ _VERSION_NOISE_PREFIXES = ("warning", "note", "notice", "deprecat", "[")
 _VERSION_PATTERN = re.compile(r"\d+\.\d+")
 
 
-def tool_version(command: list[str]) -> str | None:
-    """Best-effort version string for an analyzer.
+class VersionUnavailable(Exception):
+    """A tool gave no usable version; the message says why.
+
+    Reads as a predicate ("is not installed", "--version timed out after
+    300s"), so callers put the tool's name in front.
+    """
+
+
+def tool_version(command: list[str]) -> str:
+    """Version string for an analyzer.
 
     Recorded in every snapshot: a metric is only comparable across time if you
-    know which build of which tool produced it.  Returns ``None`` rather than a
-    guess when no line looks like a version -- an unknown version is a fact,
-    a wrong one is corruption.
+    know which build of which tool produced it.  Raises rather than guessing
+    when no line looks like a version -- an unknown version is a fact, a wrong
+    one is corruption -- and says which failure it was: "not installed" for a
+    tool that was merely slow sends the reader after the wrong problem.
     """
-    result = run(command, timeout=60)
+    result = run(command, timeout=VERSION_TIMEOUT_SECONDS)
+    if result.not_found:
+        raise VersionUnavailable("is not installed")
+    if result.timed_out:
+        raise VersionUnavailable(f"--version timed out after {VERSION_TIMEOUT_SECONDS}s")
     if result.returncode != 0:
-        return None
+        # The end, not the start: a traceback or a Node error ends with its cause.
+        detail = (result.stderr.strip() or result.stdout.strip())[-500:]
+        raise VersionUnavailable(f"--version exited {result.returncode}: {detail or 'no output'}")
     text = (result.stdout or "") + "\n" + (result.stderr or "")
     for line in (raw.strip() for raw in text.splitlines()):
         if not line or line.lower().startswith(_VERSION_NOISE_PREFIXES):
             continue
         if _VERSION_PATTERN.search(line):
             return line
-    return None
+    raise VersionUnavailable("--version did not report a version")

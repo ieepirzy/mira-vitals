@@ -1,5 +1,9 @@
 """Analyzer failure must never look like a clean result."""
 
+import sys
+
+import pytest
+
 from mira_vitals.analyzers import base, ruff_lint, tests_cov, typecheck
 
 
@@ -23,19 +27,51 @@ def test_version_parsing_skips_an_update_warning(monkeypatch):
     assert base.tool_version(["pyright", "--version"]) == "pyright 1.1.408"
 
 
-def test_version_parsing_returns_none_rather_than_a_guess(monkeypatch):
+def test_version_parsing_raises_rather_than_guessing(monkeypatch):
     """An unknown version is a fact; a wrong one is corruption."""
     monkeypatch.setattr(
         base,
         "run",
         lambda command, timeout=60: base.Completed(returncode=0, stdout="no idea\n", stderr="", duration=0.0),
     )
-    assert base.tool_version(["thing", "--version"]) is None
+    with pytest.raises(base.VersionUnavailable, match="did not report a version"):
+        base.tool_version(["thing", "--version"])
+
+
+def test_a_slow_version_command_is_not_reported_as_not_installed(monkeypatch):
+    """#17: pyright's first call was slow, and CI said it was not installed."""
+    monkeypatch.setattr(base, "VERSION_TIMEOUT_SECONDS", 0.2)
+    slow = [sys.executable, "-c", "import time; time.sleep(30)"]
+    with pytest.raises(base.VersionUnavailable, match=r"timed out after 0\.2s"):
+        base.tool_version(slow)
+
+
+def test_a_failing_version_command_reports_the_end_of_its_stderr():
+    broken = [sys.executable, "-c", "import sys; sys.stderr.write('x' * 2000 + ' libatomic missing'); sys.exit(127)"]
+    with pytest.raises(base.VersionUnavailable, match="exited 127: .*libatomic missing$"):
+        base.tool_version(broken)
+
+
+def test_an_absent_command_is_reported_as_not_installed(tmp_path):
+    with pytest.raises(base.VersionUnavailable, match="^is not installed$"):
+        base.tool_version([str(tmp_path / "absent"), "--version"])
+
+
+@pytest.mark.parametrize("checker", ["pyright", "mypy"])
+def test_the_checker_error_carries_the_version_failure(monkeypatch, checker):
+    def timed_out(command):
+        raise base.VersionUnavailable("--version timed out after 300s")
+
+    monkeypatch.setattr(typecheck, "tool_version", timed_out)
+    data, tool = typecheck.collect(["src"], tool_name=checker)
+    assert tool.status == data["status"] == "unavailable"
+    assert tool.error == f"{checker} --version timed out after 300s"
+    assert data["errors"] is None
 
 
 def test_a_missing_tool_yields_null_counts_not_zero(monkeypatch):
     monkeypatch.setattr(ruff_lint, "which", lambda name: None)
-    monkeypatch.setattr(ruff_lint, "tool_version", lambda command: None)
+    monkeypatch.setenv("PATH", "")
     data, tool = ruff_lint.collect(["src"])
     assert tool.status == "unavailable"
     assert data["errors"] is None and data["total"] is None
