@@ -43,7 +43,7 @@ or, in a workflow, the composite action
 | Cache hit or miss | `--cache name=hit` or `MIRA_VITALS_CACHE_<NAME>` | Pass `setup-uv`'s `cache-hit`, `actions/cache`'s output, etc. |
 | Runner CPU used, CPU throttled, CPU limit | cgroup v2 | Throttling is the "slow suite" that is really a CPU quota. Delta against the `start` baseline. |
 | Runner speed at the start | `ci start` | A fixed piece of single-threaded work, repeated for 2 seconds before the job's own first step: loops per second, the CPU share it got, the best and the median chunk, the Python version and the CPU model as the runner sees it. See "Runner speed". |
-| Runner and node | environment | Printed in the `start` step's log too, so a job that is killed before its report still says where it ran. |
+| Runner and node | environment | The node is sent with the report. The `start` step's log names only the runner and its speed, never the node, because a public repository's logs are public. (The report's own summary names the node, where the runner exposes it.) |
 | Runner memory peak and limit | cgroup v2 | `memory.peak` vs `memory.max`. |
 | Outcome, attempt, run identity | environment | `run_attempt > 1` is a rerun. |
 
@@ -1063,8 +1063,8 @@ before anything else runs:
 | `cpu_share` near 1, best chunk as usual, median high | Disturbed, with time the guest can't see being taken away (steal can look like this). |
 
 * It takes 2 seconds, and that is a limit on time, not an amount of work, so a
-  slow runner isn't held up longer. `MIRA_VITALS_CI_PROBE_SECONDS` changes it
-  (5 at most; 0 turns the probe off). It runs in the foreground: beside the
+  slow runner isn't held up longer. `MIRA_VITALS_CI_PROBE_SECONDS` can shorten
+  it, never lengthen it (0 turns the probe off). It runs in the foreground: beside the
   job's first steps it would measure those as well, and slow them.
 * It never fails a job, and its CPU isn't counted in the job's own.
 * It is interpreter speed, one thread, one moment. Compare runners with the

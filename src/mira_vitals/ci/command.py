@@ -199,9 +199,9 @@ def _node_name(env: dict[str, str]) -> str | None:
 
 
 def _probe(env: dict[str, str]) -> None:
-    """The speed probe, and where the job runs, in the job's log: that line is
-    there also when the job is killed before its report."""
-    where = f"runner {env.get('RUNNER_NAME') or 'unknown'}, node {_node_name(env) or 'unknown'}"
+    """The speed probe. Its line in the job's log is there also when the job is
+    killed before its report. It names the runner, as the platform's own log
+    does, but not the node: a public repository's logs are public."""
     speed = "not probed"
     try:
         budget = probe.seconds(env)
@@ -212,7 +212,7 @@ def _probe(env: dict[str, str]) -> None:
                 json.dump(result, handle)
     except (OSError, ValueError, ArithmeticError) as exc:
         _warn(f"speed probe: {exc}")
-    print(_line(f"mira-vitals ci: {where}, speed {speed}"), flush=True)
+    print(_line(f"mira-vitals ci: runner {env.get('RUNNER_NAME') or 'unknown'}, speed {speed}"), flush=True)
 
 
 def _read_probe(env: dict[str, str]) -> dict[str, Any] | None:

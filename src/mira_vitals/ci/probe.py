@@ -25,9 +25,10 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-#: Wall seconds the probe takes, and the most a caller can ask for.
+#: Wall seconds the probe takes, and the most a caller can ask for: the
+#: variable can shorten the probe or turn it off, never hold a job up longer.
 SECONDS = 2.0
-MAX_SECONDS = 5.0
+MAX_SECONDS = 2.0
 
 #: Interpreter loops in a chunk: around a millisecond, so that a chunk is
 #: short next to a scheduler's time slice and the clock is read often.

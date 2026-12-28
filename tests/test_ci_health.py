@@ -974,7 +974,7 @@ def test_probe_is_bounded_by_time_not_by_work():
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(None, 2.0), ("", 2.0), ("0", 0.0), ("-3", 0.0), ("600", 5.0), ("inf", 2.0), ("nan", 2.0), ("fast", 2.0)],
+    [(None, 2.0), ("", 2.0), ("0", 0.0), ("-3", 0.0), ("0.5", 0.5), ("2.1", 2.0), ("600", 2.0), ("inf", 2.0), ("nan", 2.0), ("fast", 2.0)],
 )
 def test_probe_seconds_are_clamped(value, expected):
     assert probe.seconds({} if value is None else {"MIRA_VITALS_CI_PROBE_SECONDS": value}) == expected
@@ -984,7 +984,7 @@ def _probe_file(env):
     return command._probe_path(env)
 
 
-def test_start_probes_logs_the_node_and_the_report_carries_it(env, tmp_path, capsys):
+def test_start_probes_and_the_report_carries_it(env, tmp_path, capsys):
     root, summary, out = tmp_path / "cg", tmp_path / "summary.md", tmp_path / "d.json"
     _cgroup(root, 0, 0, 1)
     e = {**env, "MIRA_VITALS_CGROUP_ROOT": str(root), "MIRA_VITALS_CI_NO_SAMPLER": "1",
@@ -992,7 +992,7 @@ def test_start_probes_logs_the_node_and_the_report_carries_it(env, tmp_path, cap
     assert command.main(["start"], env=e) == 0
     # In the log at the start: a job killed before its report still says it.
     said = capsys.readouterr().out
-    assert "runner runner-pod-1, node node-a, speed " in said and "loops/s" in said
+    assert "runner runner-pod-1, speed " in said and "loops/s" in said
     command.main(["report", "--no-export", "--quiet", "--output", str(out)], env=e)
     doc = json.loads(out.read_text())
     assert doc["runner"]["probe"]["loops_per_second"] > 0
@@ -1011,11 +1011,27 @@ def test_probe_cpu_is_not_counted_as_the_jobs(env, monkeypatch):
     assert order[:2] == ["probe", "baseline"]
 
 
-def test_probe_off_says_where_the_job_runs_and_measures_nothing(env, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("seconds", ["0", "0.02"])
+@pytest.mark.parametrize("name", ["MIRA_VITALS_NODE_NAME", "NODE_NAME", "K8S_NODE_NAME", "KUBERNETES_NODE_NAME"])
+def test_start_never_prints_the_node(env, tmp_path, capfd, name, seconds):
+    """A public repository's logs are public. The record still has the node."""
+    e = {**env, name: "secret-node-7", "MIRA_VITALS_CI_PROBE_SECONDS": seconds, "MIRA_VITALS_CI_NO_SAMPLER": "1",
+         "GITHUB_STEP_SUMMARY": str(tmp_path / "s.md")}
+    assert command.main(["start"], env=e) == 0
+    said = capfd.readouterr()
+    assert "speed " in said.out and "secret-node-7" not in said.out + said.err
+    assert not (tmp_path / "s.md").exists()
+    out = tmp_path / "d.json"
+    command.main(["report", "--no-export", "--quiet", "--output", str(out)], env=e)
+    doc = json.loads(out.read_text())
+    assert record.log_records(doc, max_tests=0)[0]["attributes"]["k8s.node.name"] == "secret-node-7"
+
+
+def test_probe_off_measures_nothing(env, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(probe, "run", lambda budget: pytest.fail("probed"))
     e = {**env, "MIRA_VITALS_CI_PROBE_SECONDS": "0", "MIRA_VITALS_CI_NO_SAMPLER": "1", "NODE_NAME": "node-a"}
     assert command.main(["start"], env=e) == 0
-    assert "node node-a, speed not probed" in capsys.readouterr().out
+    assert "speed not probed" in capsys.readouterr().out
     out = tmp_path / "d.json"
     command.main(["report", "--no-export", "--quiet", "--output", str(out)], env=e)
     assert json.loads(out.read_text())["runner"]["probe"] is None
