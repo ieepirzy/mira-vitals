@@ -43,7 +43,7 @@ or, in a workflow, the composite action
 | Cache hit or miss | `--cache name=hit` or `MIRA_VITALS_CACHE_<NAME>` | Pass `setup-uv`'s `cache-hit`, `actions/cache`'s output, etc. |
 | Runner CPU used, CPU throttled, CPU limit | cgroup v2 | Throttling is the "slow suite" that is really a CPU quota. Delta against the `start` baseline. |
 | Runner speed at the start | `ci start` | A fixed piece of single-threaded work, repeated for 2 seconds before the job's own first step: loops per second, the CPU share it got, the best and the median chunk, the Python version and the CPU model as the runner sees it. See "Runner speed". |
-| Runner and node | environment | The node is sent with the report. The `start` step's log names only the runner and its speed, never the node, because a public repository's logs are public. (The report's own summary names the node, where the runner exposes it.) |
+| Runner and node | environment | The node is sent with the report. The `start` step's log names only the runner and its speed, never the node, because a public repository's logs are public. The report's log, its summary and `ci-health.json` name it only when the event says the repository is private; unknown counts as public. |
 | Runner memory peak and limit | cgroup v2 | `memory.peak` vs `memory.max`. |
 | Outcome, attempt, run identity | environment | `run_attempt > 1` is a rerun. |
 

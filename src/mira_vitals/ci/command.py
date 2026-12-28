@@ -198,6 +198,24 @@ def _node_name(env: dict[str, str]) -> str | None:
     return next((env[k] for k in names if env.get(k)), None)
 
 
+def _repository_is_private(env: dict[str, str]) -> bool:
+    """Only what the platform's own event says about this very repository
+    counts. Anything missing, unreadable or odd reads as public."""
+    try:
+        path = env.get("GITHUB_EVENT_PATH") or ""
+        if os.path.getsize(path) > optimizations.MAX_FILE_BYTES:
+            return False
+        with open(path, encoding="utf-8") as handle:
+            repo = json.load(handle)["repository"]
+        return (
+            repo["private"] is True
+            and repo.get("visibility", "private") == "private"
+            and repo["full_name"] == env.get("GITHUB_REPOSITORY")
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
 def _probe(env: dict[str, str]) -> None:
     """The speed probe. Its line in the job's log is there also when the job is
     killed before its report. It names the runner, as the platform's own log
@@ -520,6 +538,10 @@ def _report(args: argparse.Namespace, env: dict[str, str]) -> None:
             deadline=deadline,
         )
     doc["export"] = export_status
+    # The store has the node now. A public repository's log and summary are
+    # public, and so is the document once a workflow uploads it.
+    if not _repository_is_private(env):
+        doc["identity"]["node_name"] = None
     for item in export_status.get("notes") or []:
         if item not in ("--no-export",) and "no OTLP endpoint" not in item:
             warnings.append(item)
