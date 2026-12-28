@@ -269,6 +269,6 @@ def pr_linkage(env: dict[str, str]) -> dict[str, Any]:
                     base, head = pr.get("base") or {}, pr.get("head") or {}
                     out["base_sha"] = base.get("sha") if isinstance(base, dict) else None
                     out["head_sha"] = head.get("sha") if isinstance(head, dict) else None
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
     return out

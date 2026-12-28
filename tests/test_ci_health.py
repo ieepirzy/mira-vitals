@@ -919,7 +919,9 @@ def test_report_records_node_pod_and_average_cores(env, tmp_path):
     root = tmp_path / "cg"
     _cgroup(root, 0, 0, 1)
     e = {**env, "MIRA_VITALS_CGROUP_ROOT": str(root), "MIRA_VITALS_CI_NO_SAMPLER": "1",
-         "NODE_NAME": "muutto365-ci-abc", "RUNNER_NAME": "runner-pod-1"}
+         "NODE_NAME": "muutto365-ci-abc", "RUNNER_NAME": "runner-pod-1", "GITHUB_REPOSITORY": "o/r",
+         "GITHUB_EVENT_PATH": str(tmp_path / "event.json")}
+    (tmp_path / "event.json").write_text(json.dumps({"repository": _PRIVATE}))
     command.main(["start"], env=e)
     _cgroup(root, 30_000_000, 2_000_000, 2**30)
     import time as time_module
@@ -1014,17 +1016,69 @@ def test_probe_cpu_is_not_counted_as_the_jobs(env, monkeypatch):
 @pytest.mark.parametrize("seconds", ["0", "0.02"])
 @pytest.mark.parametrize("name", ["MIRA_VITALS_NODE_NAME", "NODE_NAME", "K8S_NODE_NAME", "KUBERNETES_NODE_NAME"])
 def test_start_never_prints_the_node(env, tmp_path, capfd, name, seconds):
-    """A public repository's logs are public. The record still has the node."""
+    """A public repository's logs are public."""
     e = {**env, name: "secret-node-7", "MIRA_VITALS_CI_PROBE_SECONDS": seconds, "MIRA_VITALS_CI_NO_SAMPLER": "1",
          "GITHUB_STEP_SUMMARY": str(tmp_path / "s.md")}
     assert command.main(["start"], env=e) == 0
     said = capfd.readouterr()
     assert "speed " in said.out and "secret-node-7" not in said.out + said.err
     assert not (tmp_path / "s.md").exists()
+
+
+_PRIVATE = {"full_name": "o/r", "private": True, "visibility": "private"}
+
+
+@pytest.mark.parametrize(
+    ("event", "printed"),
+    [
+        ({"repository": _PRIVATE}, True),
+        ({"repository": {"full_name": "o/r", "private": True}}, True),
+        ({"repository": {**_PRIVATE, "private": False, "visibility": "public"}}, False),
+        ({"repository": {**_PRIVATE, "visibility": "public"}}, False),
+        # Unknown is public: no event, a broken one, one that does not say, one
+        # that says it oddly, and one about another repository.
+        (None, False),
+        ("{", False),
+        pytest.param("[" * 100_000, False, id="nested"),
+        ([], False),
+        ({}, False),
+        ({"repository": None}, False),
+        ({"repository": {"full_name": "o/r"}}, False),
+        ({"repository": {**_PRIVATE, "private": "true"}}, False),
+        ({"repository": {**_PRIVATE, "full_name": "o/other"}}, False),
+    ],
+)
+def test_report_names_the_node_of_a_private_repository_only(env, tmp_path, capfd, event, printed):
+    e = {**env, "NODE_NAME": "secret-node-7", "GITHUB_REPOSITORY": "o/r", "MIRA_VITALS_CI_NO_SAMPLER": "1",
+         "GITHUB_STEP_SUMMARY": str(tmp_path / "s.md")}
+    if event is not None:
+        (tmp_path / "event.json").write_text(event if isinstance(event, str) else json.dumps(event))
+        e["GITHUB_EVENT_PATH"] = str(tmp_path / "event.json")
     out = tmp_path / "d.json"
-    command.main(["report", "--no-export", "--quiet", "--output", str(out)], env=e)
-    doc = json.loads(out.read_text())
-    assert record.log_records(doc, max_tests=0)[0]["attributes"]["k8s.node.name"] == "secret-node-7"
+    assert command.main(["report", "--no-platform", "--no-export", "--output", str(out)], env=e) == 0
+    said = capfd.readouterr()
+    assert ("- Node: secret-node-7" in said.out) is printed
+    assert ("- Node: secret-node-7" in (tmp_path / "s.md").read_text()) is printed
+    if not printed:
+        assert "secret-node-7" not in said.out + said.err + (tmp_path / "s.md").read_text()
+    # ci-health.json, which a workflow may upload.
+    assert ("secret-node-7" in out.read_text()) is printed
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_the_store_gets_the_node_of_any_repository(env, tmp_path, private):
+    api = _Api({"/v1/metrics": (200, {}), "/v1/logs": (200, {})})
+    (tmp_path / "event.json").write_text(json.dumps({"repository": {**_PRIVATE, "private": private}}))
+    out = tmp_path / "d.json"
+    try:
+        e = _gh_env(env, api, OTEL_EXPORTER_OTLP_ENDPOINT=api.url, NODE_NAME="secret-node-7",
+                    GITHUB_EVENT_PATH=str(tmp_path / "event.json"))
+        assert command.main(["report", "--no-platform", "--quiet", "--output", str(out)], env=e) == 0
+    finally:
+        api.close()
+    [logs] = [body for method, path, _, body in api.seen if path == "/v1/logs"]
+    assert b"secret-node-7" in (logs if isinstance(logs, bytes) else logs.encode())
+    assert ("secret-node-7" in out.read_text()) is private
 
 
 def test_probe_off_measures_nothing(env, tmp_path, monkeypatch, capsys):
