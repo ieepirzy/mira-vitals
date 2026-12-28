@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from mira_vitals.ci import cgroup, command, junit, marks, platforms, record
+from mira_vitals.ci import cgroup, command, junit, marks, platforms, probe, record
 from mira_vitals.ci.http import Deadline
 
 JUNIT = """<?xml version="1.0" encoding="utf-8"?>
@@ -25,7 +25,8 @@ JUNIT = """<?xml version="1.0" encoding="utf-8"?>
 
 @pytest.fixture
 def env(tmp_path):
-    return {"MIRA_VITALS_CI_DIR": str(tmp_path / "state"), "MIRA_VITALS_CGROUP_ROOT": str(tmp_path / "nocgroup")}
+    return {"MIRA_VITALS_CI_DIR": str(tmp_path / "state"), "MIRA_VITALS_CGROUP_ROOT": str(tmp_path / "nocgroup"),
+            "MIRA_VITALS_CI_PROBE_SECONDS": "0.02"}
 
 
 # --- marks -----------------------------------------------------------------
@@ -931,6 +932,154 @@ def test_report_records_node_pod_and_average_cores(env, tmp_path):
     assert doc["runner"]["cpu_avg_cores"] > 0
     attrs = record.log_records(doc, max_tests=0)[0]["attributes"]
     assert attrs["k8s.node.name"] == "muutto365-ci-abc" and attrs["k8s.pod.name"] == "runner-pod-1"
+
+
+# --- the runner speed probe ---------------------------------------------------
+
+
+class _Machine:
+    """A clock that a chunk of work moves: ``wall`` and ``cpu`` seconds each."""
+
+    def __init__(self, wall, cpu):
+        self.costs, self.now, self.cpu, self.chunks = wall, 0.0, 0.0, 0
+        self.cpu_cost = cpu
+
+    def chunk(self):
+        self.now += self.costs[self.chunks % len(self.costs)]
+        self.cpu += self.cpu_cost
+        self.chunks += 1
+
+    def run(self, budget=2.0):
+        return probe.run(budget, clock=lambda: self.now, cpu_clock=lambda: self.cpu, chunk=self.chunk)
+
+
+def test_probe_tells_a_slow_cpu_from_one_it_had_to_wait_for():
+    fast = _Machine([0.001], 0.001).run()
+    slow = _Machine([0.002], 0.002).run()
+    # Every other chunk was kept waiting for three times its work.
+    waited = _Machine([0.001, 0.003], 0.001).run()
+    assert fast["loops_per_second"] == pytest.approx(10_000_000, rel=0.01)
+    # Both are half as fast; the CPU share and the best chunk say why.
+    assert slow["loops_per_second"] == pytest.approx(fast["loops_per_second"] / 2, rel=0.01)
+    assert waited["loops_per_second"] == pytest.approx(fast["loops_per_second"] / 2, rel=0.01)
+    assert (slow["cpu_share"], slow["chunk_best_us"]) == (1.0, 2000.0)
+    assert (waited["cpu_share"], waited["chunk_best_us"]) == (0.5, 1000.0)
+
+
+def test_probe_is_bounded_by_time_not_by_work():
+    crawling = _Machine([0.5], 0.001)
+    assert crawling.run(2.0)["seconds"] == 2.0
+    assert crawling.chunks == 4
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, 2.0), ("", 2.0), ("0", 0.0), ("-3", 0.0), ("0.5", 0.5), ("2.1", 2.0), ("600", 2.0), ("inf", 2.0), ("nan", 2.0), ("fast", 2.0)],
+)
+def test_probe_seconds_are_clamped(value, expected):
+    assert probe.seconds({} if value is None else {"MIRA_VITALS_CI_PROBE_SECONDS": value}) == expected
+
+
+def _probe_file(env):
+    return command._probe_path(env)
+
+
+def test_start_probes_and_the_report_carries_it(env, tmp_path, capsys):
+    root, summary, out = tmp_path / "cg", tmp_path / "summary.md", tmp_path / "d.json"
+    _cgroup(root, 0, 0, 1)
+    e = {**env, "MIRA_VITALS_CGROUP_ROOT": str(root), "MIRA_VITALS_CI_NO_SAMPLER": "1",
+         "NODE_NAME": "node-a", "RUNNER_NAME": "runner-pod-1", "GITHUB_STEP_SUMMARY": str(summary)}
+    assert command.main(["start"], env=e) == 0
+    # In the log at the start: a job killed before its report still says it.
+    said = capsys.readouterr().out
+    assert "runner runner-pod-1, speed " in said and "loops/s" in said
+    command.main(["report", "--no-export", "--quiet", "--output", str(out)], env=e)
+    doc = json.loads(out.read_text())
+    assert doc["runner"]["probe"]["loops_per_second"] > 0
+    assert "Runner speed at the start: " in summary.read_text()
+    assert {"ci.runner.probe.speed", "ci.runner.probe.cpu_share"} <= {p["name"] for p in record.metric_points(doc)}
+    # The store reads it from the report's `ci.runner` attribute.
+    [report] = [r for r in record.log_records(doc, max_tests=0) if r["attributes"].get("event.name", r.get("event")) == "ci.report"]
+    assert report["attributes"]["ci.runner"]["probe"] == doc["runner"]["probe"]
+
+
+def test_probe_cpu_is_not_counted_as_the_jobs(env, monkeypatch):
+    order = []
+    monkeypatch.setattr(probe, "run", lambda budget: order.append("probe") or {"loops_per_second": 1})
+    monkeypatch.setattr(cgroup, "read", lambda root: order.append("baseline") or {})
+    command.main(["start"], env={**env, "MIRA_VITALS_CI_NO_SAMPLER": "1"})
+    assert order[:2] == ["probe", "baseline"]
+
+
+@pytest.mark.parametrize("seconds", ["0", "0.02"])
+@pytest.mark.parametrize("name", ["MIRA_VITALS_NODE_NAME", "NODE_NAME", "K8S_NODE_NAME", "KUBERNETES_NODE_NAME"])
+def test_start_never_prints_the_node(env, tmp_path, capfd, name, seconds):
+    """A public repository's logs are public. The record still has the node."""
+    e = {**env, name: "secret-node-7", "MIRA_VITALS_CI_PROBE_SECONDS": seconds, "MIRA_VITALS_CI_NO_SAMPLER": "1",
+         "GITHUB_STEP_SUMMARY": str(tmp_path / "s.md")}
+    assert command.main(["start"], env=e) == 0
+    said = capfd.readouterr()
+    assert "speed " in said.out and "secret-node-7" not in said.out + said.err
+    assert not (tmp_path / "s.md").exists()
+    out = tmp_path / "d.json"
+    command.main(["report", "--no-export", "--quiet", "--output", str(out)], env=e)
+    doc = json.loads(out.read_text())
+    assert record.log_records(doc, max_tests=0)[0]["attributes"]["k8s.node.name"] == "secret-node-7"
+
+
+def test_probe_off_measures_nothing(env, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(probe, "run", lambda budget: pytest.fail("probed"))
+    e = {**env, "MIRA_VITALS_CI_PROBE_SECONDS": "0", "MIRA_VITALS_CI_NO_SAMPLER": "1", "NODE_NAME": "node-a"}
+    assert command.main(["start"], env=e) == 0
+    assert "speed not probed" in capsys.readouterr().out
+    out = tmp_path / "d.json"
+    command.main(["report", "--no-export", "--quiet", "--output", str(out)], env=e)
+    assert json.loads(out.read_text())["runner"]["probe"] is None
+
+
+def test_a_failing_probe_costs_only_itself(env, monkeypatch):
+    def broken(budget):
+        raise OSError("no clock")
+
+    monkeypatch.setattr(probe, "run", broken)
+    e = {**env, "MIRA_VITALS_CI_NO_SAMPLER": "1"}
+    assert command.main(["start"], env=e) == 0
+    # The baseline after it was still taken.
+    with open(command._baseline_path(e), encoding="utf-8") as handle:
+        assert isinstance(json.load(handle), dict)
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["", "{", "[]", '{"loops_per_second": "9"}', '{"loops_per_second": NaN}', '{"loops_per_second": true}', "[" * 5000],
+)
+def test_a_probe_file_the_job_wrote_over_is_ignored(env, tmp_path, written):
+    e = {**env, "MIRA_VITALS_CI_NO_SAMPLER": "1"}
+    command.main(["start"], env=e)
+    with open(_probe_file(e), "w", encoding="utf-8") as handle:
+        handle.write(written)
+    out = tmp_path / "d.json"
+    command.main(["report", "--no-export", "--quiet", "--output", str(out)], env=e)
+    assert json.loads(out.read_text())["runner"]["probe"] is None
+
+
+def test_probe_text_from_the_job_cannot_start_a_command_or_a_table_cell(env, tmp_path):
+    e = {**env, "MIRA_VITALS_CI_NO_SAMPLER": "1", "GITHUB_STEP_SUMMARY": str(tmp_path / "s.md")}
+    command.main(["start"], env=e)
+    with open(_probe_file(e), "w", encoding="utf-8") as handle:
+        json.dump({"loops_per_second": 1e6, "cpu_model": "x\n::error::y|z", "extra": "no"}, handle)
+    out = tmp_path / "d.json"
+    command.main(["report", "--no-export", "--quiet", "--output", str(out)], env=e)
+    assert "extra" not in json.loads(out.read_text())["runner"]["probe"]
+    text = (tmp_path / "s.md").read_text()
+    assert "x ::error::y\\|z" in text and "\n::error" not in text
+
+
+def test_cpu_model_is_read_or_absent(tmp_path):
+    path = tmp_path / "cpuinfo"
+    path.write_text("processor\t: 0\nmodel name\t: Some CPU @ 2 GHz\n\nprocessor\t: 1\nmodel name\t: Other\n")
+    assert probe.cpu_model(str(path)) == "Some CPU @ 2 GHz"
+    assert probe.cpu_model(str(tmp_path / "missing")) is None
 
 
 # --- a private receiver's own CA (OTEL_EXPORTER_OTLP_CERTIFICATE) -------------

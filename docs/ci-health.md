@@ -42,6 +42,8 @@ or, in a workflow, the composite action
 | Test-time concentration | JUnit XML | p50/p90/p99, how many tests take 80% of the time, the share of the slowest 1% and 10%. |
 | Cache hit or miss | `--cache name=hit` or `MIRA_VITALS_CACHE_<NAME>` | Pass `setup-uv`'s `cache-hit`, `actions/cache`'s output, etc. |
 | Runner CPU used, CPU throttled, CPU limit | cgroup v2 | Throttling is the "slow suite" that is really a CPU quota. Delta against the `start` baseline. |
+| Runner speed at the start | `ci start` | A fixed piece of single-threaded work, repeated for 2 seconds before the job's own first step: loops per second, the CPU share it got, the best and the median chunk, the Python version and the CPU model as the runner sees it. See "Runner speed". |
+| Runner and node | environment | The node is sent with the report. The `start` step's log names only the runner and its speed, never the node, because a public repository's logs are public. (The report's own summary names the node, where the runner exposes it.) |
 | Runner memory peak and limit | cgroup v2 | `memory.peak` vs `memory.max`. |
 | Outcome, attempt, run identity | environment | `run_attempt > 1` is a rerun. |
 
@@ -91,7 +93,7 @@ cache name):
 `ci.tests.slowest_10pct_share`, `ci.runner.cpu.usage`,
 `ci.runner.cpu.throttled`, `ci.runner.cpu.throttled_ratio`,
 `ci.runner.cpu.limit`, `ci.runner.memory.peak`, `ci.runner.memory.limit`,
-`ci.cache.hit`.
+`ci.runner.probe.speed`, `ci.runner.probe.cpu_share`, `ci.cache.hit`.
 
 **Logs** (one record each; attribute `event.name` and OTLP `eventName`):
 
@@ -255,6 +257,13 @@ CREATE TABLE ci.reports
     cpu_peak_cores    Nullable(Float64),   -- busiest 5 s sample
     cpu_p95_cores     Nullable(Float64),
     memory_peak_bytes Nullable(UInt64),
+    -- The speed probe at the job's start ("Runner speed"; NULL: not probed).
+    probe_loops_per_s   Nullable(Float64),
+    probe_cpu_share     Nullable(Float64),   -- CPU time / wall time of the probe
+    probe_chunk_best_us Nullable(Float64),
+    probe_chunk_p50_us  Nullable(Float64),
+    probe_python        LowCardinality(Nullable(String)),
+    cpu_model           LowCardinality(Nullable(String)),   -- as the runner sees it
     -- Where it ran, for co-tenancy: the node (when the runner exposes it)
     -- and the runner pod (always), which ci.runner_nodes maps to a node.
     node_name         LowCardinality(Nullable(String)),
@@ -557,9 +566,10 @@ WHERE run_attempt = latest_attempt
 GROUP BY repository, sha;
 
 -- Runner pod -> node, for runners that do not expose their node name
--- (ARC's default template does not). Fed from cluster metrics
--- (kube-state-metrics kube_pod_info{namespace="arc-runners"}), a later
--- producer; reserved now.
+-- (ARC's default template does not) and for jobs that send no report. Fed
+-- from cluster metrics by a daily job of the cluster, for instance from
+-- kube-state-metrics' kube_pod_container_resource_requests, which names the
+-- pod and its node.
 CREATE TABLE ci.runner_nodes
 (
     pod     String,
@@ -569,6 +579,18 @@ CREATE TABLE ci.runner_nodes
 ENGINE = ReplacingMergeTree(seen_at)
 ORDER BY pod
 TTL toDateTime(seen_at) + INTERVAL 400 DAY;
+
+-- The node of every job a run listed, whether or not the job reported: the
+-- job's own report where it names one, else its runner pod's node.
+CREATE VIEW ci.job_nodes AS
+SELECT j.repository AS repository, j.workflow AS workflow, j.job_name AS job_name, j.job_id AS job_id,
+       j.run_id AS run_id, j.run_attempt AS run_attempt, j.conclusion AS conclusion,
+       j.started_at AS started_at, j.duration_s AS duration_s, j.runner_name AS runner_name,
+       coalesce(nullIf(r.node_name, ''), nullIf(n.node, '')) AS node
+FROM ci.jobs AS j FINAL
+LEFT JOIN ci.reports AS r FINAL
+    ON r.repository = j.repository AND r.run_id = j.run_id AND r.run_attempt = j.run_attempt AND r.job_id = j.job_id
+LEFT JOIN ci.runner_nodes AS n FINAL ON n.pod = j.runner_name;
 
 -- Co-tenancy: each reported job with the other reported jobs that ran on
 -- the same node while it ran. The before/after evidence for packing two
@@ -695,6 +717,12 @@ SELECT
     JSONExtract(rn, 'cpu_peak_cores', 'Nullable(Float64)')          AS cpu_peak_cores,
     JSONExtract(rn, 'cpu_p95_cores', 'Nullable(Float64)')           AS cpu_p95_cores,
     JSONExtract(rn, 'memory_peak_bytes', 'Nullable(UInt64)')        AS memory_peak_bytes,
+    JSONExtract(rn, 'probe', 'loops_per_second', 'Nullable(Float64)') AS probe_loops_per_s,
+    JSONExtract(rn, 'probe', 'cpu_share', 'Nullable(Float64)')      AS probe_cpu_share,
+    JSONExtract(rn, 'probe', 'chunk_best_us', 'Nullable(Float64)')  AS probe_chunk_best_us,
+    JSONExtract(rn, 'probe', 'chunk_p50_us', 'Nullable(Float64)')   AS probe_chunk_p50_us,
+    JSONExtract(rn, 'probe', 'python', 'Nullable(String)')          AS probe_python,
+    JSONExtract(rn, 'probe', 'cpu_model', 'Nullable(String)')       AS cpu_model,
     nullIf(a['k8s.node.name'], '')                                  AS node_name,
     a['k8s.pod.name']                                               AS runner_pod,
     CAST(JSONExtract(a['ci.caches'], 'Map(String, Bool)'), 'Map(LowCardinality(String), UInt8)') AS caches,
@@ -987,7 +1015,8 @@ Runners are packed two per node (4 cores shared). Each report records the
 node (`NODE_NAME` from the downward API, when the runner template sets it:
 `env: [{name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}]`
 on the runner container) and always the runner pod, which `ci.runner_nodes`
-maps to a node otherwise; the cgroup CPU quota and period, CPU used, the
+maps to a node otherwise (`ci.job_nodes` has it for every job of a run, also
+one that sends no report); the cgroup CPU quota and period, CPU used, the
 average and the peak (from 5-second samples taken by `ci start`'s detached,
 self-stopping sampler) and the throttled time. `ci.job_cotenancy` pairs every
 job with the jobs that overlapped it on its node.
@@ -1018,6 +1047,50 @@ FROM ci.job_cotenancy
 WHERE cotenants > 0
 ORDER BY duration_s DESC
 LIMIT 50;
+```
+
+## Runner speed
+
+The same job can take twice as long on one machine as on another. To tell the
+machine from the job, `ci start` does the same small work on every runner
+before anything else runs:
+
+| What the probe says | What it means |
+|---|---|
+| `cpu_share` near 1, `loops_per_second` and `chunk_best_us` as usual | A runner at its usual speed. |
+| `cpu_share` near 1, `chunk_best_us` high | The CPU itself is slow: an older model, a lower clock, a busy sibling thread. |
+| `cpu_share` well below 1 | The runner waited for a CPU: a neighbour, a quota or an oversold host. |
+| `cpu_share` near 1, best chunk as usual, median high | Disturbed, with time the guest can't see being taken away (steal can look like this). |
+
+* It takes 2 seconds, and that is a limit on time, not an amount of work, so a
+  slow runner isn't held up longer. `MIRA_VITALS_CI_PROBE_SECONDS` can shorten
+  it, never lengthen it (0 turns the probe off). It runs in the foreground: beside the
+  job's first steps it would measure those as well, and slow them.
+* It never fails a job, and its CPU isn't counted in the job's own.
+* It is interpreter speed, one thread, one moment. Compare runners with the
+  same `probe_python`; memory, disk and network aren't measured.
+
+**Runner speed per node, slowest first** (against the median of its Python)
+
+```sql
+WITH base AS
+(
+    SELECT probe_python AS py, median(probe_loops_per_s) AS usual
+    FROM ci.reports FINAL
+    WHERE ts >= now() - INTERVAL 14 DAY AND probe_loops_per_s IS NOT NULL
+    GROUP BY py
+)
+SELECT coalesce(nullIf(r.node_name, ''), n.node)              AS node,
+       count()                                                AS jobs,
+       round(median(b.usual / nullIf(r.probe_loops_per_s, 0)), 2) AS times_slower_p50,
+       round(median(r.probe_cpu_share), 2)                    AS cpu_share_p50,
+       any(r.cpu_model)                                       AS model
+FROM ci.reports AS r FINAL
+INNER JOIN base AS b ON b.py = r.probe_python
+LEFT JOIN ci.runner_nodes AS n FINAL ON n.pod = r.runner_pod
+WHERE r.ts >= now() - INTERVAL 14 DAY AND r.probe_loops_per_s IS NOT NULL
+GROUP BY node
+ORDER BY times_slower_p50 DESC;
 ```
 
 ## Optimization efficacy
