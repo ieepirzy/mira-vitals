@@ -219,7 +219,7 @@ def _read_probe(env: dict[str, str]) -> dict[str, Any] | None:
     try:
         with open(_probe_path(env), encoding="utf-8") as handle:
             return probe.clean(json.loads(handle.read(4096)))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # the last: nested brackets, before Python 3.12
         return None
 
 
