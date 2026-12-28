@@ -199,6 +199,9 @@ def metric_points(doc: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(periods, int) and periods > 0 and isinstance(nthrottled, int):
         add("ci.runner.cpu.throttled_ratio", "1", round(nthrottled / periods, 4))
     add("ci.runner.cpu.limit", "{cpu}", runner.get("cpu_limit_cores"))
+    speed = runner.get("probe") or {}
+    add("ci.runner.probe.speed", "{loop}/s", speed.get("loops_per_second"))
+    add("ci.runner.probe.cpu_share", "1", speed.get("cpu_share"))
     add("ci.runner.memory.peak", "By", runner.get("memory_peak_bytes"))
     add("ci.runner.memory.limit", "By", runner.get("memory_limit_bytes"))
     for name, hit in sorted(doc["caches"].items()):

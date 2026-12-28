@@ -17,7 +17,7 @@ import time
 from typing import Any
 
 from .. import collector_identity
-from . import cgroup, export, junit, marks, optimizations, platforms, record
+from . import cgroup, export, junit, marks, optimizations, platforms, probe, record
 from .http import Deadline
 
 DEFAULT_BUDGET_SECONDS = 60.0
@@ -185,8 +185,48 @@ def _stop_path(env: dict[str, str]) -> str:
     return os.path.join(marks.state_dir(env), "cpu-samples.stop")
 
 
+def _probe_path(env: dict[str, str]) -> str:
+    return os.path.join(marks.state_dir(env), "speed-probe.json")
+
+
+def _node_name(env: dict[str, str]) -> str | None:
+    # The node the runner pod ran on, for co-tenancy. ARC does not set it
+    # by default: the runner template exposes it through the downward API
+    # (env NODE_NAME from spec.nodeName). Without it the store maps the
+    # pod (runner_name) to its node from cluster metrics.
+    names = ("MIRA_VITALS_NODE_NAME", "NODE_NAME", "K8S_NODE_NAME", "KUBERNETES_NODE_NAME")
+    return next((env[k] for k in names if env.get(k)), None)
+
+
+def _probe(env: dict[str, str]) -> None:
+    """The speed probe, and where the job runs, in the job's log: that line is
+    there also when the job is killed before its report."""
+    where = f"runner {env.get('RUNNER_NAME') or 'unknown'}, node {_node_name(env) or 'unknown'}"
+    speed = "not probed"
+    try:
+        budget = probe.seconds(env)
+        if budget > 0:
+            result = probe.run(budget)
+            speed = probe.describe(result)
+            with open(_probe_path(env), "w", encoding="utf-8") as handle:
+                json.dump(result, handle)
+    except (OSError, ValueError, ArithmeticError) as exc:
+        _warn(f"speed probe: {exc}")
+    print(_line(f"mira-vitals ci: {where}, speed {speed}"), flush=True)
+
+
+def _read_probe(env: dict[str, str]) -> dict[str, Any] | None:
+    try:
+        with open(_probe_path(env), encoding="utf-8") as handle:
+            return probe.clean(json.loads(handle.read(4096)))
+    except (OSError, ValueError):
+        return None
+
+
 def _start(env: dict[str, str]) -> None:
     marks.record(marks.START, env=env)
+    # Before the baseline: the probe's CPU is not the job's.
+    _probe(env)
     root = env.get("MIRA_VITALS_CGROUP_ROOT") or cgroup.ROOT
     baseline = cgroup.read(root)
     try:
@@ -276,14 +316,7 @@ def _identity(env: dict[str, str], platform: str | None) -> dict[str, Any]:
         "ref": env.get("GITHUB_REF_NAME"),
         "event": env.get("GITHUB_EVENT_NAME"),
         "runner_name": env.get("RUNNER_NAME"),
-        # The node the runner pod ran on, for co-tenancy. ARC does not set it
-        # by default: the runner template exposes it through the downward API
-        # (env NODE_NAME from spec.nodeName). Without it the store maps the
-        # pod (runner_name) to its node from cluster metrics.
-        "node_name": next(
-            (env[k] for k in ("MIRA_VITALS_NODE_NAME", "NODE_NAME", "K8S_NODE_NAME", "KUBERNETES_NODE_NAME") if env.get(k)),
-            None,
-        ),
+        "node_name": _node_name(env),
         "runner_os": env.get("RUNNER_OS"),
         "runner_arch": env.get("RUNNER_ARCH"),
         "url": url,
@@ -320,6 +353,8 @@ def _summary_markdown(doc: dict[str, Any], export_status: dict[str, Any]) -> str
             f"- Runner CPU peak {runner['cpu_peak_cores']} cores, p95 {runner.get('cpu_p95_cores')}, "
             f"average {runner.get('cpu_avg_cores')} ({runner.get('cpu_samples')} samples)"
         )
+    if runner.get("probe"):
+        lines.append(f"- Runner speed at the start: {_cell(probe.describe(runner['probe']), 240)}")
     node = doc["identity"].get("node_name")
     if node:
         lines.append(f"- Node: {_cell(node, 80)}")
@@ -403,6 +438,7 @@ def _report(args: argparse.Namespace, env: dict[str, str]) -> None:
         baseline = None
     runner = cgroup.delta(cgroup.read(env.get("MIRA_VITALS_CGROUP_ROOT") or cgroup.ROOT), baseline)
     runner.update(cgroup.summarize_samples(_read_samples(env)))
+    runner["probe"] = _read_probe(env)
 
     identity = collector_identity()
     # The action runs the code from its own checkout, so the ref it was
