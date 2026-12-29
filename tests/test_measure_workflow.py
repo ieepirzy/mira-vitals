@@ -46,6 +46,43 @@ def test_the_code_and_the_reports_are_of_that_run():
     assert checkout["with"]["ref"] == "${{ inputs.commit }}"
     reports = step("Fetch the reports the gating test run produced")["with"]
     assert reports["run-id"] == "${{ inputs.run-id || github.run_id }}"
+    assert reports["github-token"] == "${{ inputs.run-id != '' && github.token || '' }}"
+
+
+def test_only_a_commit_of_the_default_branch_is_run(tmp_path):
+    guard = step("That commit is on the default branch")
+    assert guard["if"] == "inputs.commit != ''" and "continue-on-error" not in guard
+    checkout = next(i for i, s in enumerate(STEPS) if s.get("uses", "").startswith("actions/checkout@"))
+    assert STEPS.index(guard) == checkout + 1  # before anything of the commit runs
+    assert not any("pip install" in s.get("run", "") for s in STEPS[: checkout + 1])
+
+    origin, clone = tmp_path / "origin", tmp_path / "clone"
+
+    def git(*args, cwd=origin):
+        config = ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false")
+        done = subprocess.run(["git", *config, *args], cwd=cwd, capture_output=True, text=True, check=True)
+        return done.stdout.strip()
+
+    origin.mkdir()
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "one")
+    older = git("rev-parse", "HEAD")
+    git("commit", "-q", "--allow-empty", "-m", "two")
+    newest = git("rev-parse", "HEAD")
+    git("checkout", "-q", "-b", "topic")
+    git("commit", "-q", "--allow-empty", "-m", "three")
+    topic = git("rev-parse", "HEAD")
+    git("clone", "-q", str(origin), str(clone), cwd=tmp_path)
+    git("branch", "-f", "main", topic, cwd=clone)  # a local branch of that name proves nothing
+
+    def allowed(commit, branch="main"):
+        script = f"cd '{clone}'\n{guard['run']}"
+        return bash(script, COMMIT=commit, DEFAULT_BRANCH=branch).returncode == 0
+
+    assert allowed(older) and allowed(newest)
+    assert not allowed(topic)
+    assert not allowed("f" * 40)  # unknown here
+    assert not allowed(newest, branch="gone")  # nothing to compare with
 
 
 @pytest.mark.parametrize(("commit", "seen"), [("b" * 40, "b" * 40), ("", "a" * 40)])
